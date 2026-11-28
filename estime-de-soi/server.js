@@ -316,7 +316,7 @@ route('POST', '/api/test', needUser(async ({ user, body }) => {
 route('POST', '/api/checkout', needUser(async ({ user, body }) => {
   const plan = body.plan === 'yearly' ? 'yearly' : 'monthly';
   if (isPremium(user)) return [400, { error: 'Vous êtes déjà abonné·e.' }];
-  if (DEMO) return [200, { url: `${BASE_URL}/#/paiement-demo?plan=${plan}` }];
+  if (DEMO) return [200, { url: `/#/paiement-demo?plan=${plan}` }];
   if (!STRIPE_PRICES[plan]) return [500, { error: 'Tarif Stripe non configuré.' }];
   if (!user.stripeCustomerId) {
     const customer = await stripe('POST', 'customers', { email: user.email, name: user.name, metadata: { userId: user.id } });
