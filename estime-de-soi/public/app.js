@@ -1,6 +1,15 @@
 'use strict';
 
 const state = { user: null, config: null, dash: null };
+const P = window.EclatNative || {};
+const NATIVE = !!window.EclatNative;
+const PLATFORM = NATIVE ? P.platform : 'web';
+const API_BASE = NATIVE ? (window.ECLAT_CONFIG?.apiBase || '').replace(/\/$/, '') : '';
+const STORE_NAME = PLATFORM === 'ios' ? 'l’App Store' : 'Google Play';
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} },
+};
 const $view = document.getElementById('view');
 const $nav = document.getElementById('nav');
 
@@ -10,13 +19,56 @@ const PLAN_NAMES = { monthly: 'Premium mensuel', yearly: 'Premium annuel' };
 const STATUS = { active: 'actif', trialing: 'essai gratuit', past_due: 'paiement en retard', canceled: 'résilié', unpaid: 'impayé', incomplete: 'incomplet' };
 
 async function api(path, body) {
-  const res = await fetch(path, body === undefined ? {} : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
+  const headers = {};
+  const token = store.get('token');
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(API_BASE + path, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) });
+  } catch { throw new Error('Connexion au serveur impossible. Vérifiez votre réseau.'); }
   const data = await res.json().catch(() => ({}));
+  if (data.token !== undefined) store.set('token', data.token);
   if (!res.ok) throw new Error(data.error || 'Erreur');
   return data;
 }
+
+// Liens externes : navigateur intégré sur mobile
+function openLink(url) {
+  const full = url.startsWith('/') ? (API_BASE || location.origin) + url : url;
+  if (NATIVE && P.Browser) P.Browser.open({ url: full });
+  else window.open(full, '_blank', 'noopener');
+}
+document.addEventListener('click', (ev) => {
+  const a = ev.target.closest('a[data-ext]');
+  if (a) { ev.preventDefault(); openLink(a.getAttribute('href')); }
+});
+const LEGAL = '<a href="/cgu.html" data-ext>Conditions d’utilisation</a> · <a href="/confidentialite.html" data-ext>Confidentialité</a>';
+
+// ---------- Achats intégrés (RevenueCat) ----------
+const iap = {
+  ready: false,
+  get plugin() { return P.Purchases; },
+  async init() {
+    if (!NATIVE || !this.plugin || this.ready) return;
+    const apiKey = state.config.revenuecat?.[PLATFORM];
+    if (!apiKey) return;
+    await this.plugin.configure({ apiKey, appUserID: state.user?.id || null });
+    this.ready = true;
+  },
+  async login() {
+    if (!this.ready) return this.init();
+    if (state.user) await this.plugin.logIn({ appUserID: state.user.id });
+  },
+  async logout() { if (this.ready) await this.plugin.logOut().catch(() => {}); },
+  async packages() {
+    await this.init();
+    if (!this.ready) return [];
+    const { current } = await this.plugin.getOfferings();
+    return current?.availablePackages || [];
+  },
+  async sync() { state.user = (await api('/api/store/sync', {})).user; },
+};
 
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -33,9 +85,15 @@ function route() {
 const go = (hash) => { location.hash = hash; };
 const fmtDate = (d) => new Date(d).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' });
 
+function setUser(user) {
+  state.user = user;
+  if (!user) store.set('token', null);
+  if (NATIVE) (user ? iap.login() : iap.logout()).catch(() => {});
+}
+
 function renderNav() {
   $nav.innerHTML = state.user
-    ? `<a href="#/app">Mon espace</a><a href="#/tarifs">Tarifs</a><a href="#/compte">Compte</a>`
+    ? `<a href="#/app">Mon espace</a><a href="#/tarifs">${NATIVE ? 'Premium' : 'Tarifs'}</a><a href="#/compte">Compte</a>`
     : `<a href="#/tarifs">Tarifs</a><a href="#/connexion">Connexion</a><a class="btn small" href="#/inscription">Commencer</a>`;
 }
 
@@ -62,7 +120,60 @@ function pageHome() {
     </section>`;
 }
 
+async function pagePricingNative() {
+  $view.innerHTML = '<p class="muted" style="text-align:center">Chargement des offres…</p>';
+  const premium = state.user?.premium;
+  let pkgs = [];
+  try { pkgs = await iap.packages(); } catch (e) { toast(e.message); }
+  const plans = state.config.plans;
+  const card = (pkg) => {
+    const id = pkg.packageType === 'ANNUAL' ? 'yearly' : 'monthly';
+    const p = plans[id];
+    const trial = pkg.product.introPrice?.price === 0 || !!pkg.product.defaultOption?.freePhase;
+    return `<div class="card plan ${p.featured ? 'featured' : ''}">
+      ${p.featured ? '<span class="badge">Le plus avantageux</span>' : ''}
+      <h3>${esc(p.name)}</h3>
+      <div class="price">${esc(pkg.product.priceString)} <span class="small muted">${id === 'yearly' ? 'par an' : 'par mois'}</span></div>
+      <ul>${p.features.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+      ${premium ? '' : `<button class="btn" data-pkg="${esc(pkg.identifier)}">${trial ? 'Essayer gratuitement' : 'S’abonner'}</button>`}
+    </div>`;
+  };
+  $view.innerHTML = `
+    <section class="hero"><h1>Éclat Premium</h1><p>Le programme complet, tous les exercices et votre historique illimité.</p></section>
+    ${premium ? '<p class="card" style="text-align:center">Vous êtes déjà Premium ✨ <a href="#/compte">Gérer mon abonnement</a></p><br>' : ''}
+    <section class="grid pricing">${pkgs.length ? pkgs.map(card).join('') : '<p class="card muted">Les offres ne sont pas disponibles pour le moment.</p>'}</section>
+    <div style="text-align:center;margin-top:20px" class="stack">
+      <button class="linkbtn" id="restore">Restaurer mes achats</button>
+      <p class="small muted">L’abonnement est facturé sur votre compte ${STORE_NAME} à la confirmation de l’achat (ou à la fin de l’essai gratuit). Il se renouvelle automatiquement sauf résiliation au moins 24 h avant la fin de la période en cours. Vous pouvez le gérer et le résilier dans les réglages de votre compte ${STORE_NAME}.</p>
+      <p class="small">${LEGAL}</p>
+    </div>`;
+  $view.querySelectorAll('[data-pkg]').forEach((b) => b.onclick = async () => {
+    if (!state.user) return go('#/inscription?plan=1');
+    b.disabled = true;
+    try {
+      await iap.plugin.purchasePackage({ aPackage: pkgs.find((x) => x.identifier === b.dataset.pkg) });
+      await iap.sync();
+      toast('Bienvenue dans Éclat Premium ✨');
+      go('#/app');
+    } catch (e) {
+      if (!e?.userCancelled && String(e?.code) !== '1') toast(e?.message || 'Achat impossible');
+      b.disabled = false;
+    }
+  });
+  document.getElementById('restore').onclick = async () => {
+    if (!state.user) return go('#/connexion');
+    try {
+      await iap.init();
+      await iap.plugin.restorePurchases();
+      await iap.sync();
+      toast(state.user.premium ? 'Achats restaurés ✨' : 'Aucun abonnement trouvé pour ce compte.');
+      render();
+    } catch (e) { toast(e.message); }
+  };
+}
+
 function pagePricing() {
+  if (NATIVE) return pagePricingNative();
   const plans = state.config.plans;
   const premium = state.user?.premium;
   $view.innerHTML = `
@@ -85,7 +196,7 @@ function pagePricing() {
         </div>`;
       }).join('')}
     </section>
-    <p class="small muted" style="text-align:center;margin-top:24px">Prix TTC. Résiliable à tout moment depuis votre compte ; l’accès Premium reste actif jusqu’à la fin de la période payée.</p>`;
+    <p class="small muted" style="text-align:center;margin-top:24px">Prix TTC. Résiliable à tout moment depuis votre compte ; l’accès Premium reste actif jusqu’à la fin de la période payée.<br>${LEGAL}</p>`;
   $view.querySelectorAll('[data-plan]').forEach((b) => b.onclick = () => checkout(b.dataset.plan, b));
 }
 
@@ -110,7 +221,7 @@ function pageDemoPayment(params) {
   </div>`;
   document.getElementById('pay').onclick = async () => {
     try {
-      state.user = (await api('/api/demo/subscribe', { plan })).user;
+      setUser((await api('/api/demo/subscribe', { plan })).user);
       toast('Bienvenue dans Éclat Premium ✨');
       go('#/app');
     } catch (e) { toast(e.message); }
@@ -124,6 +235,7 @@ function pageAuth(mode, params) {
     ${signup ? '<label for="name">Prénom</label><input id="name" autocomplete="given-name" maxlength="40">' : ''}
     <label for="email">E-mail</label><input id="email" type="email" autocomplete="email" required>
     <label for="password">Mot de passe</label><input id="password" type="password" autocomplete="${signup ? 'new-password' : 'current-password'}" minlength="8" required>
+    ${signup ? `<p class="small muted">En créant un compte, vous acceptez les ${LEGAL.replace(' · ', ' et la politique de ').replace('Confidentialité', 'confidentialité')}.</p>` : ''}
     <p class="error" id="err"></p>
     <button class="btn" style="width:100%">${signup ? 'Créer mon compte gratuit' : 'Se connecter'}</button>
     <p class="small muted" style="text-align:center">${signup ? 'Déjà inscrit·e ? <a href="#/connexion">Connexion</a>' : 'Pas encore de compte ? <a href="#/inscription">Inscription</a>'}</p>
@@ -133,7 +245,7 @@ function pageAuth(mode, params) {
     const v = (id) => document.getElementById(id)?.value;
     try {
       const { user } = await api(signup ? '/api/register' : '/api/login', { name: v('name'), email: v('email'), password: v('password') });
-      state.user = user;
+      setUser(user);
       const plan = params.get('plan');
       if (plan && !user.premium) { go('#/tarifs'); toast('Choisissez votre formule pour démarrer l’essai.'); }
       else go('#/app');
@@ -282,43 +394,104 @@ function tabProgress(el, d) {
 }
 
 // ---------- Compte ----------
+function subscriptionActions(u, s) {
+  const fromStore = s?.source === 'store';
+  if (!u.premium || !s) {
+    return `<p>Formule <strong>Découverte</strong> (gratuite).</p><a class="btn" href="#/tarifs">Passer au Premium</a>
+      ${u.hasBilling && !NATIVE && !state.config.demo ? '<button class="btn ghost" id="portal">Mes factures</button>' : ''}
+      ${NATIVE ? '<button class="linkbtn" id="restore">Restaurer mes achats</button>' : ''}`;
+  }
+  if (fromStore && NATIVE) return '<button class="btn ghost" id="manageStore">Gérer / résilier mon abonnement</button>';
+  if (fromStore) return `<p class="small muted">Abonnement souscrit dans l’application mobile : gérez-le depuis ${s.store === 'APP_STORE' ? 'les réglages de votre iPhone (App Store)' : 'l’application Google Play'}.</p>`;
+  if (NATIVE) return '<p class="small muted">Cet abonnement se gère depuis votre espace sur le site web.</p>';
+  return state.config.demo ? '<button class="btn ghost" id="cancelDemo">Résilier (démo)</button>' : '<button class="btn ghost" id="portal">Gérer / résilier mon abonnement</button>';
+}
+
 function pageAccount(params) {
   if (!state.user) return go('#/connexion');
   const u = state.user;
   const s = u.subscription;
+  const storeActive = s?.source === 'store' && u.premium && !s.cancelAtPeriodEnd;
   if (params.get('paiement') === 'ok') toast('Merci ! Votre abonnement est en cours d’activation.');
   $view.innerHTML = `<div class="stack" style="max-width:640px;margin:0 auto">
     <div class="card"><h3>Mon compte</h3><p>${esc(u.name)}<br><span class="muted">${esc(u.email)}</span></p>
       <button class="btn ghost small" id="logout">Se déconnecter</button></div>
     <div class="card stack"><h3>Abonnement</h3>
       ${u.premium && s ? `<p><strong>${PLAN_NAMES[s.plan] || 'Premium'}</strong> — ${STATUS[s.status] || s.status}</p>
-        ${s.currentPeriodEnd ? `<p class="muted small">${s.cancelAtPeriodEnd ? 'Se termine le' : s.status === 'trialing' ? 'Fin de l’essai le' : 'Prochain renouvellement le'} ${fmtDate(s.currentPeriodEnd * 1000)}</p>` : ''}
-        ${state.config.demo ? '<button class="btn ghost" id="cancelDemo">Résilier (démo)</button>' : '<button class="btn ghost" id="portal">Gérer / résilier mon abonnement</button>'}`
-      : `<p>Formule <strong>Découverte</strong> (gratuite).</p><a class="btn" href="#/tarifs">Passer au Premium</a>
-        ${u.hasBilling && !state.config.demo ? '<button class="btn ghost" id="portal">Mes factures</button>' : ''}`}
+        ${s.currentPeriodEnd ? `<p class="muted small">${s.cancelAtPeriodEnd ? 'Se termine le' : s.status === 'trialing' ? 'Fin de l’essai le' : 'Prochain renouvellement le'} ${fmtDate(s.currentPeriodEnd * 1000)}</p>` : ''}` : ''}
+      ${subscriptionActions(u, s)}
     </div>
+    ${NATIVE ? `<form class="card" id="rem"><h3>Rappel quotidien</h3>
+      <p class="small muted">Une notification chaque jour pour votre moment Éclat.</p>
+      <label for="remTime">Heure</label><input id="remTime" type="time" value="${esc(store.get('reminder') || '20:00')}" style="max-width:160px">
+      <p></p><button class="btn small">${store.get('reminder') ? 'Mettre à jour' : 'Activer'}</button>
+      ${store.get('reminder') ? '<button type="button" class="btn ghost small" id="remOff">Désactiver</button>' : ''}</form>` : ''}
+    <p class="small muted" style="text-align:center">${LEGAL}</p>
     <form class="card" id="del"><h3>Supprimer mon compte</h3>
-      <p class="small muted">Supprime définitivement votre journal, vos humeurs et résultats, et résilie votre abonnement.</p>
+      <p class="small muted">Supprime définitivement votre journal, vos humeurs et résultats${s?.source === 'store' ? '' : ', et résilie votre abonnement'}.</p>
+      ${storeActive ? `<p class="small error">Votre abonnement ${s.store === 'APP_STORE' ? 'App Store' : 'Google Play'} n’est pas résilié automatiquement : résiliez-le d’abord, sinon il continuera d’être facturé.</p>` : ''}
       <label for="pw">Mot de passe</label><input id="pw" type="password" required autocomplete="current-password">
       <p class="error" id="derr"></p><button class="btn ghost">Supprimer définitivement</button></form>
   </div>`;
-  document.getElementById('logout').onclick = async () => { await api('/api/logout', {}); state.user = null; go('#/'); };
+  document.getElementById('logout').onclick = async () => { await api('/api/logout', {}).catch(() => {}); setUser(null); go('#/'); };
+  const manage = document.getElementById('manageStore');
+  if (manage) manage.onclick = async () => {
+    let url = null;
+    try { await iap.init(); url = (await iap.plugin.getCustomerInfo()).customerInfo?.managementURL; } catch {}
+    openLink(url || (PLATFORM === 'ios' ? 'https://apps.apple.com/account/subscriptions' : 'https://play.google.com/store/account/subscriptions'));
+  };
+  const restore = document.getElementById('restore');
+  if (restore) restore.onclick = async () => {
+    try { await iap.init(); await iap.plugin.restorePurchases(); await iap.sync(); toast(state.user.premium ? 'Achats restaurés ✨' : 'Aucun abonnement trouvé.'); render(); }
+    catch (e) { toast(e.message); }
+  };
+  const rem = document.getElementById('rem');
+  if (rem) rem.onsubmit = async (ev) => {
+    ev.preventDefault();
+    const time = document.getElementById('remTime').value || '20:00';
+    if (await reminders.enable(time)) { toast(`Rappel programmé à ${time}`); render(); }
+    else toast('Autorisez les notifications dans les réglages du téléphone.');
+  };
+  const remOff = document.getElementById('remOff');
+  if (remOff) remOff.onclick = async () => { await reminders.disable(); toast('Rappel désactivé'); render(); };
   const portal = document.getElementById('portal');
   if (portal) portal.onclick = async () => { try { location.href = (await api('/api/billing-portal', {})).url; } catch (e) { toast(e.message); } };
   const cancel = document.getElementById('cancelDemo');
-  if (cancel) cancel.onclick = async () => { state.user = (await api('/api/demo/cancel', {})).user; toast('Abonnement résilié'); render(); };
+  if (cancel) cancel.onclick = async () => { setUser((await api('/api/demo/cancel', {})).user); toast('Abonnement résilié'); render(); };
   document.getElementById('del').onsubmit = async (ev) => {
     ev.preventDefault();
-    try { await api('/api/account/delete', { password: document.getElementById('pw').value }); state.user = null; go('#/'); toast('Compte supprimé'); }
+    try { await api('/api/account/delete', { password: document.getElementById('pw').value }); setUser(null); await reminders.disable(); go('#/'); toast('Compte supprimé'); }
     catch (e) { document.getElementById('derr').textContent = e.message; }
   };
 }
+
+// ---------- Rappels (notifications locales) ----------
+const reminders = {
+  get plugin() { return P.LocalNotifications; },
+  async enable(time) {
+    if (!this.plugin) return false;
+    const perm = await this.plugin.requestPermissions();
+    if (perm.display !== 'granted') return false;
+    const [hour, minute] = time.split(':').map(Number);
+    await this.plugin.cancel({ notifications: [{ id: 1 }] }).catch(() => {});
+    await this.plugin.schedule({ notifications: [{
+      id: 1, title: 'Votre moment Éclat ✨', body: 'Deux minutes pour noter trois belles choses de votre journée.',
+      schedule: { on: { hour, minute } },
+    }] });
+    store.set('reminder', time);
+    return true;
+  },
+  async disable() {
+    store.set('reminder', null);
+    if (this.plugin) await this.plugin.cancel({ notifications: [{ id: 1 }] }).catch(() => {});
+  },
+};
 
 // ---------- Routeur ----------
 async function render() {
   const { path, params } = route();
   if (path === '/compte' && params.get('paiement') === 'ok') {
-    try { state.user = (await api('/api/me')).user; } catch {}
+    try { setUser((await api('/api/me')).user); } catch {}
   }
   renderNav();
   window.scrollTo(0, 0);
@@ -336,6 +509,14 @@ window.addEventListener('hashchange', render);
     const [cfg, me] = await Promise.all([api('/api/config'), api('/api/me')]);
     state.config = cfg;
     state.user = me.user;
-  } catch { $view.innerHTML = '<p class="card">Serveur injoignable.</p>'; return; }
+    if (!me.user) store.set('token', null);
+  } catch {
+    $view.innerHTML = '<div class="card stack" style="text-align:center"><p>Serveur injoignable. Vérifiez votre connexion Internet.</p><button class="btn" onclick="location.reload()">Réessayer</button></div>';
+    return;
+  }
+  if (NATIVE) {
+    iap.init().then(() => state.user && iap.sync()).catch(() => {});
+    P.App?.addListener('resume', () => { if (state.user) iap.sync().catch(() => {}); });
+  }
   render();
 })();

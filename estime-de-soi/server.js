@@ -17,6 +17,15 @@ const STRIPE_PRICES = {
   yearly: process.env.STRIPE_PRICE_YEARLY || '',
 };
 const DEMO = !STRIPE_KEY;
+// Achats intégrés App Store / Google Play via RevenueCat
+const RC_SECRET = process.env.REVENUECAT_SECRET_KEY || '';
+const RC_WEBHOOK_AUTH = process.env.REVENUECAT_WEBHOOK_AUTH || '';
+const RC_PUBLIC_KEYS = { ios: process.env.REVENUECAT_IOS_KEY || '', android: process.env.REVENUECAT_ANDROID_KEY || '' };
+const RC_ENTITLEMENT = process.env.REVENUECAT_ENTITLEMENT || 'premium';
+const RC_API = process.env.REVENUECAT_API_URL || 'https://api.revenuecat.com';
+// Origines autorisées à appeler l'API (application mobile Capacitor)
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'capacitor://localhost,https://localhost,http://localhost')
+  .split(',').map((o) => o.trim()).filter(Boolean);
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : path.join(__dirname, 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 const PUBLIC_DIR = path.join(__dirname, 'public');
@@ -62,10 +71,13 @@ function isPremium(u) {
 
 function publicUser(u) {
   return {
+    id: u.id,
     email: u.email,
     name: u.name,
     premium: isPremium(u),
     subscription: u.subscription ? {
+      source: u.subscription.source || 'stripe',
+      store: u.subscription.store || null,
       plan: u.subscription.plan,
       status: u.subscription.status,
       currentPeriodEnd: u.subscription.currentPeriodEnd,
@@ -91,8 +103,12 @@ function parseCookies(req) {
   }
   return out;
 }
+function sessionToken(req) {
+  const auth = req.headers.authorization || '';
+  return auth.startsWith('Bearer ') ? auth.slice(7) : parseCookies(req).sid;
+}
 function sessionUser(req) {
-  const t = parseCookies(req).sid;
+  const t = sessionToken(req);
   const s = t && db.sessions[t];
   if (!s) return null;
   if (s.exp < Date.now()) { delete db.sessions[t]; save(); return null; }
@@ -183,7 +199,7 @@ function readBody(req, limit = 1e6) {
     req.on('error', reject);
   });
 }
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.webp': 'image/webp', '.webmanifest': 'application/manifest+json' };
 function serveStatic(req, res) {
   let p = decodeURIComponent(new URL(req.url, BASE_URL).pathname);
   if (p === '/') p = '/index.html';
@@ -205,7 +221,9 @@ const needUser = (fn) => async (ctx) => {
 
 route('GET', '/api/health', async () => [200, { ok: true }]);
 
-route('GET', '/api/config', async () => [200, { demo: DEMO, plans: C.PLANS }]);
+route('GET', '/api/config', async () => [200, {
+  demo: DEMO, plans: C.PLANS, revenuecat: { ...RC_PUBLIC_KEYS, entitlement: RC_ENTITLEMENT },
+}]);
 
 route('POST', '/api/register', async ({ body, ip }) => {
   if (rateLimited(ip)) return [429, { error: 'Trop de tentatives, réessayez plus tard.' }];
@@ -232,11 +250,11 @@ function login(userId) {
   const token = crypto.randomBytes(32).toString('hex');
   db.sessions[token] = { userId, exp: Date.now() + SESSION_DAYS * 864e5 };
   save();
-  return [200, { user: publicUser(db.users[userId]) }, { 'Set-Cookie': sessionCookie(token, SESSION_DAYS * 86400) }];
+  return [200, { user: publicUser(db.users[userId]), token }, { 'Set-Cookie': sessionCookie(token, SESSION_DAYS * 86400) }];
 }
 
 route('POST', '/api/logout', async ({ req }) => {
-  delete db.sessions[parseCookies(req).sid];
+  delete db.sessions[sessionToken(req)];
   save();
   return [200, { ok: true }, { 'Set-Cookie': sessionCookie('', 0) }];
 });
@@ -373,9 +391,56 @@ route('POST', '/api/stripe/webhook', async ({ raw, req }) => {
   return [200, { received: true }];
 });
 
+// ---------- RevenueCat (App Store / Google Play) ----------
+async function syncStore(user) {
+  if (!RC_SECRET) throw new Error('REVENUECAT_SECRET_KEY non configurée.');
+  const res = await fetch(`${RC_API}/v1/subscribers/${encodeURIComponent(user.id)}`, {
+    headers: { Authorization: `Bearer ${RC_SECRET}` },
+  });
+  if (!res.ok) throw new Error('RevenueCat injoignable');
+  const sub = (await res.json()).subscriber || {};
+  const ent = sub.entitlements?.[RC_ENTITLEMENT];
+  if (!ent) {
+    if (user.subscription?.source === 'store') user.subscription = null;
+  } else {
+    const exp = ent.expires_date ? Math.floor(Date.parse(ent.expires_date) / 1000) : null;
+    const info = sub.subscriptions?.[ent.product_identifier] || {};
+    const active = !exp || exp * 1000 > Date.now();
+    if (active || user.subscription?.source === 'store' || !user.subscription) {
+      user.subscription = {
+        source: 'store',
+        store: info.store || null,
+        id: ent.product_identifier,
+        plan: /year|annu|12m|_an\b/i.test(ent.product_identifier) ? 'yearly' : 'monthly',
+        status: !active ? 'expired' : info.billing_issues_detected_at ? 'past_due' : info.period_type === 'trial' ? 'trialing' : 'active',
+        currentPeriodEnd: exp,
+        cancelAtPeriodEnd: !!info.unsubscribe_detected_at,
+      };
+    }
+  }
+  save();
+}
+
+route('POST', '/api/store/sync', needUser(async ({ user }) => {
+  await syncStore(user);
+  return [200, { user: publicUser(user) }];
+}));
+
+route('POST', '/api/revenuecat/webhook', async ({ req, body }) => {
+  const auth = req.headers.authorization || '';
+  const ok = RC_WEBHOOK_AUTH && auth.length === RC_WEBHOOK_AUTH.length &&
+    crypto.timingSafeEqual(Buffer.from(auth), Buffer.from(RC_WEBHOOK_AUTH));
+  if (!ok) return [401, { error: 'Non autorisé' }];
+  const ev = body.event || {};
+  const ids = [ev.app_user_id, ev.original_app_user_id, ...(ev.aliases || [])];
+  const user = ids.map((id) => db.users[id]).find(Boolean);
+  if (user) await syncStore(user);
+  return [200, { received: true }];
+});
+
 route('POST', '/api/account/delete', needUser(async ({ user, body }) => {
   if (!checkPassword(String(body.password || ''), user)) return [401, { error: 'Mot de passe incorrect.' }];
-  if (!DEMO && user.subscription?.id && ['active', 'trialing', 'past_due'].includes(user.subscription.status)) {
+  if (!DEMO && user.subscription?.source !== 'store' && user.subscription?.id && ['active', 'trialing', 'past_due'].includes(user.subscription.status)) {
     await stripe('DELETE', `subscriptions/${user.subscription.id}`);
   }
   for (const k of ['entries', 'moods', 'tests', 'progress']) delete db[k][user.id];
@@ -387,6 +452,15 @@ route('POST', '/api/account/delete', needUser(async ({ user, body }) => {
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, BASE_URL);
+  const origin = req.headers.origin;
+  if (origin && ALLOWED_ORIGINS.includes(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    res.setHeader('Vary', 'Origin');
+  }
+  if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
   if (!url.pathname.startsWith('/api/')) return serveStatic(req, res);
   const handler = routes[`${req.method} ${url.pathname}`];
   if (!handler) return send(res, 404, { error: 'Introuvable' });

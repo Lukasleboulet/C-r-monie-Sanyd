@@ -1,0 +1,17 @@
+{
+  "appId": "fr.eclat.estimedesoi",
+  "appName": "Éclat",
+  "webDir": "public",
+  "backgroundColor": "#fff8f3",
+  "android": {
+    "allowMixedContent": false
+  },
+  "ios": {
+    "contentInset": "never"
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "iconColor": "#e2607a"
+    }
+  }
+}

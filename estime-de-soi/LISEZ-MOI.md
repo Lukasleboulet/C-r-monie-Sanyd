@@ -10,9 +10,13 @@ Une application web pour renforcer son estime de soi au quotidien, avec une form
 
 Les deux formules Premium commencent par **7 jours d'essai gratuit**. Les prix affichés se modifient dans `content.js` (`PLANS`). Le montant réellement facturé, lui, est celui configuré dans Stripe.
 
-- **Sans dépendance** : Node.js 18 ou plus, rien à installer (`npm install` n'est pas nécessaire).
+- **Serveur sans dépendance** : Node.js 18 ou plus. `npm install` ne sert que pour compiler les applications mobiles.
 - **Mode démo** : tant que `STRIPE_SECRET_KEY` est vide, les paiements sont simulés pour tout tester.
 - Les données (comptes, journaux) sont enregistrées dans `data/db.json` (ou dans `DATA_DIR`). **Ce dossier doit être conservé entre deux redémarrages**, d'où le besoin d'un disque persistant chez l'hébergeur.
+
+## Application mobile (App Store et Google Play)
+Le dossier contient aussi les projets **iOS** (`ios/`) et **Android** (`android/`), créés avec Capacitor. Dans l'application, l'abonnement passe par les achats intégrés d'Apple et de Google (via RevenueCat), comme les stores l'exigent. Sur le site web, il passe par Stripe.
+👉 Toutes les étapes de publication sont dans **[PUBLIER-STORES.md](PUBLIER-STORES.md)**.
 
 ## Tester en local
 ```
@@ -87,4 +91,9 @@ Ne mettez **jamais** ces clés sur GitHub : `.env` est déjà exclu par `.gitign
 | `content.js` | Formules et prix, affirmations, exercices, programme 30 jours, test de Rosenberg |
 | `public/` | Interface (page d'accueil, tarifs, espace membre, compte) |
 | `Dockerfile` | Image pour Railway, Render ou un VPS |
+| `capacitor.config.json`, `android/`, `ios/` | Projets des applications mobiles |
+| `mobile/native-entry.js` → `public/native.js` | Plugins natifs (achats, rappels, navigateur), empaquetés par `npm run build:native` |
+| `public/config.js` | Adresse du serveur utilisée par l'application mobile |
+| `public/cgu.html`, `public/confidentialite.html` | Modèles de CGU et de politique de confidentialité **à compléter** |
+| `assets/` | Icône et écran de démarrage (sources) |
 | `DEMARRER.bat` | Lancement sur Windows avec Cloudflare Tunnel |

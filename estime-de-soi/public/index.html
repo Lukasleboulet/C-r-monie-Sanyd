@@ -2,15 +2,18 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#e2607a">
   <title>Éclat — Estime de soi</title>
   <meta name="description" content="Éclat vous aide à renforcer votre estime de soi, chaque jour : journal de gratitude, exercices guidés, programme de 30 jours.">
-  <link rel="icon" href="/logo.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="logo.svg" type="image/svg+xml">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/icon-512.webp">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <header class="topbar">
-    <a href="#/" class="brand"><img src="/logo.svg" alt="" width="28" height="28"> Éclat</a>
+    <a href="#/" class="brand"><img src="logo.svg" alt="" width="28" height="28"> Éclat</a>
     <nav id="nav"></nav>
   </header>
   <main id="view"></main>
@@ -18,6 +21,8 @@
     <p>Éclat ne remplace pas un suivi médical ou psychologique. En cas de détresse, appelez le <strong>3114</strong> (numéro national de prévention du suicide, 24 h/24, gratuit) ou le <strong>15</strong>.</p>
   </footer>
   <div id="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js"></script>
+  <script src="config.js"></script>
+  <script src="native.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>
